@@ -16,6 +16,9 @@ library(readr)
 library(hms)
 library(here)
 
+# Anchor project root for Connect / shinyapps.io (no .Rproj in the bundle).
+here::i_am("app.R")
+
 source("utils.R")
 source("moex_share_prices.R")
 source("oil_dynamic.R")

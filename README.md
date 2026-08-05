@@ -15,13 +15,13 @@ source("dependencies.R")
 4.  Launch the app:
 
 ``` r
-source("fsi_updater_app.R")
+shiny::runApp(launch.browser = TRUE)
 ```
 
 Or from the shell:
 
 ``` sh
-Rscript -e "shiny::runApp('fsi_updater_app.R', launch.browser = TRUE)"
+Rscript -e "shiny::runApp(launch.browser = TRUE)"
 ```
 
 The app opens in your default browser. Use **Get prices** / **Get data** / **Refresh** on each tab to fetch fresh values.
@@ -39,8 +39,8 @@ The app opens in your default browser. Use **Get prices** / **Get data** / **Ref
 
 ```         
 .
-├── fsi_updater_app.R   # Main Shiny app (entry point)
-├── dependencies.R      # Install all required CRAN packages
+├── app.R               # Main Shiny app (entry point; required name for Posit Connect)
+├── dependencies.R      # Install all required CRAN packages (local only)
 ├── utils.R             # Shared helpers (safeGet, caching, TSV formatting)
 ├── oil_dynamic.R       # Urals/Brent spot via Profinance WebSocket
 ├── fx.R                # MOEX and CBR exchange rates
@@ -49,13 +49,14 @@ The app opens in your default browser. Use **Get prices** / **Get data** / **Ref
 ├── moex_share_prices.R # MOEX equity prices
 ├── cbonds_indices.R    # Cbonds commodity and bond indices
 ├── cbr_mmarket.R       # RUONIA, key rate, MIACR, MOSPRIME
+├── .rscignore          # Files excluded from rsconnect / Connect bundles
 ├── archive/            # Legacy scripts (old Profinance SSE oil.R, debugger apps, …)
 ├── docs/
 │   └── R_style_guide.md  # Coding conventions for this repo
 └── README.md
 ```
 
-Legacy standalone apps (`fin_data_app.R`, `share_price_app.R`, etc.) were merged into `fsi_updater_app.R` or moved under `archive/`.
+Legacy standalone apps (`fin_data_app.R`, `share_price_app.R`, etc.) were merged into `app.R` or moved under `archive/`.
 
 ## Dependencies
 
@@ -129,6 +130,67 @@ Function names follow `camelCase` (see `docs/R_style_guide.md`).
 | `zcyc.R` | MOEX ZCYC API, `dynamic.csv` archive |
 | `cbonds_indices.R` | Cbonds public API |
 | `cbr_mmarket.R` | CBR SOAP / web services |
+
+## Deploy to Posit Connect Cloud (from RStudio)
+
+### Why the previous publish failed
+
+Posit Connect Cloud for **Shiny for R** expects the primary file to be named **`app.R`**. Publishing `fsi_updater_app.R` uploads the file, but the server still looks for a Connect-style entry point and fails with:
+
+`Unable to locate fsi_updater_app.R` / `The primary file was not found in the source repository`
+
+The line `RETICULATE_PYTHON_FALLBACK unset` is harmless here — this app is R-only and does not need Python.
+
+RStudio also stored the failed publish under `rsconnect/documents/…`, which means it treated the script as a **document**, not a Shiny app. After renaming to `app.R`, publish again as a Shiny application (preferably a **new** content item).
+
+### What to include in the bundle
+
+| Include | Role |
+|--------|------|
+| `app.R` | Entry point (`shinyApp(...)`) |
+| `utils.R`, `moex_share_prices.R`, `oil_dynamic.R`, `zcyc.R`, `moex_indices.R`, `fx.R`, `cbonds_indices.R`, `cbr_mmarket.R` | Sourced by the app |
+
+Do **not** ship secrets (`fred_key.txt`, `eia_key.txt`), `archive/`, `api_docs/`, `docs/`, large caches (`dynamic.csv*`), or `dependencies.R` (it calls `install.packages()`, which Connect Cloud rejects). `.rscignore` already excludes these.
+
+Optional: include `dynamic.csv` / `dynamic.csv.zip` only if you need offline ZCYC history without downloading from MOEX on the server.
+
+### Steps in RStudio
+
+1. Open the project (`fsi_updater.Rproj`) and confirm the entry file is `app.R`.
+2. Run the app locally once: click **Run App** on `app.R` (or `shiny::runApp()`).
+3. (Recommended once) generate a manifest so you can inspect packages/files:
+
+   ``` r
+   rsconnect::writeManifest()
+   ```
+
+   Check that `manifest.json` has `"appmode": "shiny"` and lists `app.R` (not the old name). Commit `manifest.json` if you also use Git-backed publish on Connect Cloud.
+4. Publish:
+   - Open **`app.R`** (not another script).
+   - **File → Publish…** / purple publish button.
+   - Choose **Posit Connect Cloud** (`connect.posit.cloud`) and account `iamkulikov`.
+   - Publish as a **new** Shiny app (do not reuse the broken `fsi_updater2` document deployment).
+   - In the file picker, keep the R modules listed above; leave ignored items unchecked (or rely on `.rscignore`).
+5. After a successful deploy, open the Connect URL and exercise each tab (MOEX prices, FSI components, yield curve). Network calls to MOEX/CBR/Cbonds/Profinance must be allowed from Connect’s outbound network.
+
+### Programmatic alternative
+
+``` r
+rsconnect::deployApp(
+  appDir = ".",
+  appPrimaryDoc = "app.R",
+  appName = "fsi_updater",
+  account = "iamkulikov",
+  server = "connect.posit.cloud",
+  forceUpdate = TRUE
+)
+```
+
+`appFiles` is optional: with `.rscignore` present, `deployApp()` / the IDE publish dialog will skip the ignored paths.
+
+### shinyapps.io
+
+The same `app.R` layout works for shinyapps.io. Republish from `app.R` so the deployment record moves under a Shiny app path instead of `rsconnect/documents/`.
 
 ## License
 
