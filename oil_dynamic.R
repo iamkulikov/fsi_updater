@@ -35,7 +35,7 @@ scrapeProfinanceKeys <- function() {
   response <- safeGet(
     "https://www.profinance.ru/urals/",
     add_headers("User-Agent" = .profinanceUserAgent),
-    timeout_sec = 6L,
+    timeout_sec = 20L,
     label = "profinance urals keys"
   )
   if (is.null(response)) {
@@ -168,7 +168,7 @@ scrapeProfinanceKeys <- function() {
       return()
     }
 
-    if (!.profinanceWsLogged) {
+    if (isTRUE(getOption("fsi.debug", FALSE)) && !.profinanceWsLogged) {
       message("[oil_dynamic] Decrypted sample: ", plain)
       .profinanceWsLogged <<- TRUE
     }
@@ -215,4 +215,26 @@ scrapeProfinanceKeys <- function() {
   )
 }
 
-getCurrentOilPricesDynamic <- cacheForSession(.getCurrentOilPricesDynamicImpl)
+#' Current Urals/Brent via Profinance WebSocket (no session memoisation).
+#'
+#' A successful result is reused for up to 60s; NA / empty results are never cached.
+getCurrentOilPricesDynamic <- function(timeout_sec = 10L) {
+  cache <- getOption("fsi.oil_price_cache", default = NULL)
+  if (
+    is.list(cache) &&
+      !is.null(cache$ts) &&
+      !is.null(cache$value) &&
+      difftime(Sys.time(), cache$ts, units = "secs") < 60 &&
+      is.data.frame(cache$value) &&
+      nrow(cache$value) > 0 &&
+      any(!is.na(cache$value$price))
+  ) {
+    return(cache$value)
+  }
+
+  value <- .getCurrentOilPricesDynamicImpl(timeout_sec = timeout_sec)
+  if (is.data.frame(value) && nrow(value) > 0 && any(!is.na(value$price))) {
+    options(fsi.oil_price_cache = list(ts = Sys.time(), value = value))
+  }
+  value
+}

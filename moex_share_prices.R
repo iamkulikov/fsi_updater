@@ -8,80 +8,82 @@ library(jsonlite)
 library(tidyr)
 library(lubridate)
 
+#' Latest TQBR prices for many tickers via one MOEX board request.
 getRecentStockPrices <- function(tickers) {
   tickers <- as.character(tickers)
   today_date <- Sys.Date()
-
-  map(tickers, function(ticker) {
-    empty <- naTibble(
+  empty_row <- function(ticker) {
+    naTibble(
       ticker = ticker,
       price = NA_real_,
       time = NA_character_,
       shortname = NA_character_,
       secname = NA_character_
     )
+  }
 
-    url <- paste0(
-      "https://iss.moex.com/iss/engines/stock/markets/shares/securities/",
-      ticker, ".xml"
-    )
-    response <- safeGet(url, label = paste("MOEX stock", ticker))
-    if (is.null(response)) {
-      return(empty)
+  url <- "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json"
+  response <- safeGet(
+    url,
+    query = list(
+      securities = paste(unique(tickers), collapse = ","),
+      `iss.meta` = "off",
+      `iss.only` = "securities,marketdata",
+      `securities.columns` = "SECID,SHORTNAME,SECNAME",
+      `marketdata.columns` = "SECID,LAST,TIME,SYSTIME"
+    ),
+    label = "MOEX TQBR securities"
+  )
+
+  if (is.null(response)) {
+    return(map(tickers, empty_row) |> list_rbind())
+  }
+
+  content_text <- tryCatch(
+    content(response, as = "text", encoding = "UTF-8"),
+    error = function(e) NULL
+  )
+  if (is.null(content_text)) {
+    return(map(tickers, empty_row) |> list_rbind())
+  }
+
+  data <- tryCatch(fromJSON(content_text, flatten = TRUE), error = function(e) NULL)
+  if (is.null(data)) {
+    return(map(tickers, empty_row) |> list_rbind())
+  }
+
+  securities <- NULL
+  if (!is.null(data$securities$data) && length(data$securities$data) > 0) {
+    securities <- as.data.frame(data$securities$data, stringsAsFactors = FALSE)
+    if (!is.null(data$securities$columns)) {
+      colnames(securities) <- data$securities$columns
+    }
+  }
+
+  marketdata <- NULL
+  if (!is.null(data$marketdata$data) && length(data$marketdata$data) > 0) {
+    marketdata <- as.data.frame(data$marketdata$data, stringsAsFactors = FALSE)
+    if (!is.null(data$marketdata$columns)) {
+      colnames(marketdata) <- data$marketdata$columns
+    }
+  }
+
+  map(tickers, function(ticker) {
+    shortname <- NA_character_
+    secname <- NA_character_
+    if (!is.null(securities) && "SECID" %in% names(securities)) {
+      sec_row <- securities |> filter(SECID == ticker) |> slice(1)
+      if (nrow(sec_row) > 0) {
+        if ("SHORTNAME" %in% names(sec_row)) {
+          shortname <- as.character(sec_row$SHORTNAME[1])
+        }
+        if ("SECNAME" %in% names(sec_row)) {
+          secname <- as.character(sec_row$SECNAME[1])
+        }
+      }
     }
 
-    content_text <- tryCatch(
-      content(response, as = "text", encoding = "UTF-8"),
-      error = function(e) NULL
-    )
-    if (is.null(content_text)) {
-      return(empty)
-    }
-
-    doc <- tryCatch(read_xml(content_text), error = function(e) NULL)
-    if (is.null(doc)) {
-      return(empty)
-    }
-
-    rows_marketdata <- xml_find_all(doc, "//data[@id='marketdata']/rows/row")
-    rows_securities <- xml_find_all(doc, "//data[@id='securities']/rows/row")
-
-    if (length(rows_marketdata) == 0 && length(rows_securities) == 0) {
-      return(empty)
-    }
-
-    market_data <- rows_marketdata |>
-      map(\(row) {
-        tibble(
-          BOARDID = xml_attr(row, "BOARDID"),
-          price = as.numeric(xml_attr(row, "LAST")),
-          time = xml_attr(row, "TIME"),
-          date = xml_attr(row, "SYSTIME") |> as_datetime() |> as_date()
-        )
-      }) |>
-      list_rbind() |>
-      filter(BOARDID == "TQBR", !is.na(price))
-
-    security_data <- rows_securities |>
-      map(\(row) {
-        tibble(
-          BOARDID = xml_attr(row, "BOARDID"),
-          shortname = xml_attr(row, "SHORTNAME"),
-          secname = xml_attr(row, "SECNAME")
-        )
-      }) |>
-      list_rbind() |>
-      filter(BOARDID == "TQBR") |>
-      slice(1)
-
-    shortname <- security_data$shortname |>
-      first() |>
-      coalesce(NA)
-    secname <- security_data$secname |>
-      first() |>
-      coalesce(NA)
-
-    if (nrow(market_data) == 0) {
+    if (is.null(marketdata) || !"SECID" %in% names(marketdata)) {
       return(naTibble(
         ticker = ticker,
         price = NA_real_,
@@ -91,20 +93,40 @@ getRecentStockPrices <- function(tickers) {
       ))
     }
 
-    market_row <- market_data |>
-      filter(date == today_date) |>
-      slice(1)
+    md <- marketdata |>
+      filter(SECID == ticker) |>
+      mutate(
+        price = suppressWarnings(as.numeric(LAST)),
+        time = as.character(TIME),
+        date = if ("SYSTIME" %in% names(marketdata)) {
+          suppressWarnings(as_date(as_datetime(SYSTIME)))
+        } else if ("UPDATETIME" %in% names(marketdata)) {
+          today_date
+        } else {
+          today_date
+        }
+      ) |>
+      filter(!is.na(price))
 
+    if (nrow(md) == 0) {
+      return(naTibble(
+        ticker = ticker,
+        price = NA_real_,
+        time = NA_character_,
+        shortname = shortname,
+        secname = secname
+      ))
+    }
+
+    market_row <- md |> filter(date == today_date) |> slice(1)
     if (nrow(market_row) == 0) {
-      market_row <- market_data |>
-        arrange(desc(date)) |>
-        slice(1)
+      market_row <- md |> arrange(desc(date)) |> slice(1)
     }
 
     tibble(
       ticker = ticker,
-      price = market_row$price |> first() |> coalesce(NA_real_),
-      time = market_row$time |> first() |> coalesce(NA_character_),
+      price = market_row$price[1] %||% NA_real_,
+      time = market_row$time[1] %||% NA_character_,
       shortname = shortname,
       secname = secname
     )

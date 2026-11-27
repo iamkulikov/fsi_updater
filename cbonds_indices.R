@@ -5,6 +5,31 @@ library(dplyr)
 library(tibble)
 library(purrr)
 
+#' Parse CbondsIndexValue.numeric without noisy warnings for expected empties.
+.parseCbondsNumeric <- function(raw_value, index_code, date) {
+  if (is.null(raw_value) || length(raw_value) == 0) {
+    return(NA_real_)
+  }
+
+  raw_chr <- trimws(as.character(raw_value[[1]]))
+  # "***" is Cbonds' placeholder for unpublished / unavailable values.
+  if (!nzchar(raw_chr) || raw_chr %in% c("null", "NULL", "NA", "N/A", "-", "[]", "***")) {
+    return(NA_real_)
+  }
+
+  value <- suppressWarnings(as.numeric(raw_chr))
+  if (length(value) != 1L || is.na(value)) {
+    message(sprintf(
+      "[cbonds] Failed to parse index %s on %s; raw=%s",
+      index_code,
+      date,
+      raw_chr
+    ))
+    return(NA_real_)
+  }
+  value
+}
+
 getCbondsIndex <- function(index_code,
                            start_date = NULL,
                            end_date = Sys.Date(),
@@ -52,10 +77,28 @@ getCbondsIndex <- function(index_code,
       return(naTibble(date = as.Date(date), value = NA_real_))
     }
 
-    tibble(date = as.Date(date), value = as.numeric(json_data$CbondsIndexValue.numeric))
+    tibble(
+      date = as.Date(date),
+      value = .parseCbondsNumeric(json_data$CbondsIndexValue.numeric, index_code, date)
+    )
   }
 
-  map(formatted_dates, fetchIndex) |> list_rbind()
+  result <- map(formatted_dates, fetchIndex) |> list_rbind()
+
+  if (nrow(result) > 0 && all(is.na(result$value))) {
+    message(sprintf(
+      "[cbonds] Index %s returned no numeric values for %s .. %s",
+      index_code,
+      format(start_date),
+      format(end_date)
+    ))
+    attr(result, "cbonds_status") <- sprintf(
+      "Cbonds index %s: no data for selected dates",
+      index_code
+    )
+  }
+
+  result
 }
 
 getIfxCbonds <- function(start_date = NULL, end_date = Sys.Date(), api_key = NULL) {

@@ -32,7 +32,15 @@ getHistIndexData <- function(index_codes = "IMOEX",
       index_code, ".json"
     )
 
-    response <- safeGet(base_url, label = paste("MOEX index hist", index_code))
+    response <- safeGet(
+      base_url,
+      query = list(
+        from = format(start_date, "%Y-%m-%d"),
+        till = format(end_date, "%Y-%m-%d"),
+        `iss.meta` = "off"
+      ),
+      label = paste("MOEX index hist", index_code)
+    )
     if (is.null(response)) {
       next
     }
@@ -58,8 +66,16 @@ getHistIndexData <- function(index_codes = "IMOEX",
     earliest_date <- Sys.Date()
 
     for (i in seq((pages - 1) * page_size, 0, by = -page_size)) {
-      url <- paste0(base_url, "?start=", i)
-      response <- safeGet(url, label = paste("MOEX index hist page", index_code))
+      response <- safeGet(
+        base_url,
+        query = list(
+          from = format(start_date, "%Y-%m-%d"),
+          till = format(end_date, "%Y-%m-%d"),
+          start = i,
+          `iss.meta` = "off"
+        ),
+        label = paste("MOEX index hist page", index_code)
+      )
 
       if (is.null(response)) {
         next
@@ -134,7 +150,15 @@ getHistIndexData <- function(index_codes = "IMOEX",
 getCurrentIndexData <- function(index_codes) {
   url <- "https://iss.moex.com/iss/engines/stock/markets/index/securities.json"
 
-  response <- safeGet(url, label = "MOEX index current")
+  response <- safeGet(
+    url,
+    query = list(
+      securities = paste(unique(index_codes), collapse = ","),
+      `iss.meta` = "off",
+      `iss.only` = "securities,marketdata"
+    ),
+    label = "MOEX index current"
+  )
   if (is.null(response)) {
     return(naTibble(
       indicator = index_codes,

@@ -15,6 +15,7 @@ fsi_packages <- c(
   "tibble",
   "purrr",
   "readr",
+  "readxl",
   "lubridate",
   "hms",
   "here",

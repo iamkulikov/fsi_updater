@@ -100,10 +100,15 @@ getCbrFxRates <- function(currency_names = c("US Dollar", "Euro", "Юань"),
       return(NULL)
     }
 
+    # Value is for Nominal units (e.g. 100 JPY); always convert to per-1.
+    values <- as.numeric(gsub(",", ".", xml_text(xml_find_all(records, "Value"))))
+    nominals <- as.numeric(xml_text(xml_find_all(records, "Nominal")))
+    nominals[is.na(nominals) | nominals <= 0] <- 1
+
     tibble(
       date = dmy(xml_attr(records, "Date")),
       currency = name,
-      value = as.numeric(gsub(",", ".", xml_text(xml_find_all(records, "Value"))))
+      value = values / nominals
     )
   })
 
@@ -138,7 +143,7 @@ getHistFxRates <- function(currencies = c("USD", "EUR", "CNY"),
   results <- list()
   for (currency in currencies) {
     api_url <- paste0(
-      "http://iss.moex.com/iss/statistics/engines/futures/markets/indicativerates/securities/",
+      "https://iss.moex.com/iss/statistics/engines/futures/markets/indicativerates/securities/",
       currency, "/RUB.json?from=", start_str, "&till=", end_str, "&iss.meta=off"
     )
 
@@ -197,7 +202,7 @@ getCurrentFxRates <- function(currencies = c("USD", "EUR", "CNY")) {
 
   for (currency in currencies) {
     api_url <- paste0(
-      "http://iss.moex.com/iss/statistics/engines/futures/markets/indicativerates/securities/",
+      "https://iss.moex.com/iss/statistics/engines/futures/markets/indicativerates/securities/",
       currency, "/RUB.json?iss.meta=off"
     )
 

@@ -11,6 +11,12 @@ library(purrr)
 
 here::i_am("zcyc.R")
 
+.dynamicCsvDownloadFailed <- FALSE
+.dynamicCsvMaxAgeSec <- 30 * 60
+# ~189 KB. Locally this finishes in a second. At ~2 KB/s (EU / Posit) it needs
+# about 95s, so the ceiling is 180s. The UI does not wait on it.
+.dynamicCsvTimeoutSec <- 180L
+
 computeYield <- function(beta_0, beta_1, beta_2, lambda, g, duration) {
   if (missing(duration) || !is.numeric(duration)) {
     warning("`duration` must be a numeric value.")
@@ -51,8 +57,12 @@ getCurrentGyield <- function(duration_years = c(1, 5, 10)) {
     yield = NA_real_
   )
 
-  api_url <- "https://iss.moex.com/iss/history/engines/stock/zcyc.json"
-  response <- safeGet(api_url, label = "MOEX ZCYC current")
+  api_url <- "https://iss.moex.com/iss/engines/stock/zcyc.json"
+  response <- safeGet(
+    api_url,
+    query = list(`iss.meta` = "off", `iss.only` = "params"),
+    label = "MOEX ZCYC current"
+  )
 
   if (is.null(response)) {
     return(empty)
@@ -71,8 +81,12 @@ getCurrentGyield <- function(duration_years = c(1, 5, 10)) {
     return(empty)
   }
 
-  zcyc_df <- as.data.frame(data$params$data)
-  colnames(zcyc_df) <- data$params$columns
+  raw_params <- data$params$data
+  if (is.null(dim(raw_params))) {
+    raw_params <- matrix(unlist(raw_params), nrow = 1)
+  }
+  zcyc_df <- as.data.frame(raw_params, stringsAsFactors = FALSE)
+  colnames(zcyc_df) <- tolower(data$params$columns)
   latest_data <- tail(zcyc_df, 1)
   date <- as.Date(latest_data$tradedate)
 
@@ -97,15 +111,52 @@ getCurrentGyield <- function(duration_years = c(1, 5, 10)) {
   )
 }
 
+#' TRUE if the last ensureDynamicCsv attempt failed to refresh the file.
+dynamicCsvDownloadFailed <- function() {
+  isTRUE(.dynamicCsvDownloadFailed)
+}
+
+dynamicCsvIsFresh <- function(csv_file_path, max_age_sec = .dynamicCsvMaxAgeSec) {
+  if (!file.exists(csv_file_path)) {
+    return(FALSE)
+  }
+  age <- difftime(Sys.time(), file.info(csv_file_path)$mtime, units = "secs")
+  !is.na(age) && as.numeric(age) < max_age_sec
+}
+
+.acquireDynamicCsvLock <- function(folder_path, stale_sec = .dynamicCsvTimeoutSec + 30L) {
+  lock_dir <- file.path(folder_path, "dynamic.csv.lock")
+  if (dir.exists(lock_dir)) {
+    age <- difftime(Sys.time(), file.info(lock_dir)$mtime, units = "secs")
+    if (!is.na(age) && as.numeric(age) > stale_sec) {
+      unlink(lock_dir, recursive = TRUE)
+    }
+  }
+  dir.create(lock_dir, showWarnings = FALSE)
+}
+
+.releaseDynamicCsvLock <- function(folder_path) {
+  unlink(file.path(folder_path, "dynamic.csv.lock"), recursive = TRUE)
+}
+
 .downloadDynamicCsvImpl <- function(folder_path = here()) {
   zip_file_path <- file.path(folder_path, "dynamic.csv.zip")
   csv_file_path <- file.path(folder_path, "dynamic.csv")
-  download_url <- "http://moex.com/iss/downloads/engines/stock/zcyc/dynamic.csv.zip"
+  download_url <- "https://iss.moex.com/iss/downloads/engines/stock/zcyc/dynamic.csv.zip"
 
   message("Downloading historical yield curve parameters...")
   ok <- tryCatch(
     {
-      download.file(download_url, destfile = zip_file_path, mode = "wb", quiet = TRUE)
+      response <- safeGet(
+        download_url,
+        httr::write_disk(zip_file_path, overwrite = TRUE),
+        timeout_sec = .dynamicCsvTimeoutSec,
+        max_retries = 1L,
+        label = "MOEX ZCYC dynamic.csv.zip"
+      )
+      if (is.null(response)) {
+        return(FALSE)
+      }
       unzip(zip_file_path, exdir = folder_path)
       file.exists(csv_file_path)
     },
@@ -115,13 +166,75 @@ getCurrentGyield <- function(duration_years = c(1, 5, 10)) {
     }
   )
 
-  if (!ok) {
-    return(NULL)
-  }
-  csv_file_path
+  ok
 }
 
-ensureDynamicCsv <- cacheForSession(.downloadDynamicCsvImpl)
+#' Ensure dynamic.csv is present and reasonably fresh (mtime < 30 min).
+#'
+#' `block = FALSE` (chart and FSI table) returns an existing file immediately,
+#' even if it is stale, so the UI does not wait on the zip. `block = TRUE`
+#' refreshes a stale file, up to 120s, and only one such download runs at a time.
+#' Failures are not memoised. On failure an existing file is kept and
+#' dynamicCsvDownloadFailed() is set.
+ensureDynamicCsv <- function(folder_path = here(),
+                             max_age_sec = .dynamicCsvMaxAgeSec,
+                             block = FALSE) {
+  csv_file_path <- file.path(folder_path, "dynamic.csv")
+  .dynamicCsvDownloadFailed <<- FALSE
+
+  if (dynamicCsvIsFresh(csv_file_path, max_age_sec)) {
+    return(csv_file_path)
+  }
+
+  if (!block && file.exists(csv_file_path)) {
+    return(csv_file_path)
+  }
+
+  if (!.acquireDynamicCsvLock(folder_path)) {
+    if (file.exists(csv_file_path)) {
+      message("[zcyc] dynamic.csv refresh already in progress")
+      return(csv_file_path)
+    }
+    .dynamicCsvDownloadFailed <<- TRUE
+    return(NULL)
+  }
+  on.exit(.releaseDynamicCsvLock(folder_path), add = TRUE)
+
+  ok <- .downloadDynamicCsvImpl(folder_path)
+  if (isTRUE(ok) && file.exists(csv_file_path)) {
+    return(csv_file_path)
+  }
+
+  .dynamicCsvDownloadFailed <<- TRUE
+  if (file.exists(csv_file_path)) {
+    message("[zcyc] Using existing dynamic.csv; refresh failed")
+    return(csv_file_path)
+  }
+  NULL
+}
+
+#' Download dynamic.csv if it is stale. Returns "ok", "fresh", "busy", or "failed".
+#' Does not block the Shiny UI: call it from a future. Only one download runs.
+refreshDynamicCsv <- function(folder_path = here()) {
+  csv_file_path <- file.path(folder_path, "dynamic.csv")
+  if (dynamicCsvIsFresh(csv_file_path)) {
+    return("fresh")
+  }
+  if (!.acquireDynamicCsvLock(folder_path)) {
+    return("busy")
+  }
+  on.exit(.releaseDynamicCsvLock(folder_path), add = TRUE)
+
+  before <- if (file.exists(csv_file_path)) file.info(csv_file_path)$mtime else NA
+  ok <- .downloadDynamicCsvImpl(folder_path)
+  after <- if (file.exists(csv_file_path)) file.info(csv_file_path)$mtime else NA
+  if (isTRUE(ok) && !is.na(after) && (is.na(before) || after > before)) {
+    return("ok")
+  }
+
+  .dynamicCsvDownloadFailed <<- TRUE
+  "failed"
+}
 
 getHistGyields <- function(start_date = NULL,
                            end_date = Sys.Date(),
